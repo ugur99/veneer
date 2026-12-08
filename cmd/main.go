@@ -40,6 +40,7 @@ import (
 	karpenterv1alpha1 "sigs.k8s.io/karpenter/pkg/apis/v1alpha1"
 
 	"github.com/nextdoor/veneer/pkg/config"
+	"github.com/nextdoor/veneer/pkg/coordination"
 	"github.com/nextdoor/veneer/pkg/metrics"
 	"github.com/nextdoor/veneer/pkg/overlay"
 	"github.com/nextdoor/veneer/pkg/preference"
@@ -159,6 +160,31 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Create coordination backend if enabled
+	var coordinator coordination.Coordinator
+	if cfg.Coordination.Backend == "dynamodb" {
+		dynamoCoord, err := coordination.NewDynamoDBCoordinator(coordination.DynamoDBConfig{
+			TableName: cfg.Coordination.DynamoDB.TableName,
+			Region:    cfg.Coordination.DynamoDB.Region,
+			RoleArn:   cfg.Coordination.DynamoDB.RoleArn,
+			ClusterID: cfg.Coordination.ClusterID,
+			ClaimTTL:  cfg.Coordination.DynamoDB.ClaimTTL,
+			DemandTTL: cfg.Coordination.DynamoDB.DemandTTL,
+		})
+		if err != nil {
+			setupLog.Error(err, "unable to create DynamoDB coordinator")
+			os.Exit(1)
+		}
+		coordinator = dynamoCoord
+		setupLog.Info("DynamoDB coordination enabled",
+			"cluster_id", cfg.Coordination.ClusterID,
+			"table", cfg.Coordination.DynamoDB.TableName,
+			"region", cfg.Coordination.DynamoDB.Region)
+	} else {
+		coordinator = coordination.NewNoopCoordinator()
+		setupLog.Info("coordination disabled, running in single-cluster mode")
+	}
+
 	// Create decision engine and generator for NodeOverlay lifecycle management
 	decisionEngine := overlay.NewDecisionEngine(cfg)
 	generator := overlay.NewGeneratorWithOptions(cfg.Overlays.Disabled)
@@ -181,6 +207,7 @@ func main() {
 		Config:           cfg,
 		DecisionEngine:   decisionEngine,
 		Generator:        generator,
+		Coordinator:      coordinator,
 		Logger:           ctrl.Log.WithName("metrics-reconciler"),
 		Client:           mgr.GetClient(),
 		Metrics:          veneerMetrics,

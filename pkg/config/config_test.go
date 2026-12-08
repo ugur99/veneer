@@ -18,6 +18,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -687,4 +688,674 @@ func TestValidateOverlayManagement(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestValidateCoordination tests coordination configuration validation.
+func TestValidateCoordination(t *testing.T) {
+	baseConfig := func() Config {
+		return Config{
+			PrometheusURL: "http://prometheus:9090",
+			LogLevel:      "info",
+			AWS: AWSConfig{
+				AccountID: "123456789012",
+				Region:    "us-west-2",
+			},
+			Overlays: validOverlayManagementConfig(),
+		}
+	}
+
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr bool
+	}{
+		{
+			name: "coordination disabled (empty backend)",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend: "",
+				}
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid dynamodb configuration",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "prod-us-west-2-cluster-1",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-capacity-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 5 * time.Minute,
+					},
+				}
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid dynamodb with cross-account role",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "staging-cluster",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-east-1",
+						RoleArn:         "arn:aws:iam::123456789012:role/VeneerRole",
+						ClaimTTL:        15 * time.Minute,
+						RenewalInterval: 7 * time.Minute,
+					},
+				}
+			},
+			wantErr: false,
+		},
+		{
+			name: "missing cluster ID",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 5 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid cluster ID (uppercase)",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "PROD-Cluster",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 5 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid cluster ID (underscore)",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "prod_cluster_1",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 5 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid cluster ID (starts with hyphen)",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "-prod-cluster",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 5 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid cluster ID (ends with hyphen)",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "prod-cluster-",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 5 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid cluster ID (too long)",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "a234567890123456789012345678901234567890123456789012345678901234",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 5 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing dynamodb table name",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "prod-cluster",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 5 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing dynamodb region",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "prod-cluster",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 5 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "claim TTL too short",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "prod-cluster",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        30 * time.Second,
+						RenewalInterval: 15 * time.Second,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "renewal interval too short",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "prod-cluster",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 30 * time.Second,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "renewal interval >= claim TTL",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "prod-cluster",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        10 * time.Minute,
+						RenewalInterval: 10 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "renewal interval > claim TTL",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "dynamodb",
+					ClusterID: "prod-cluster",
+					DynamoDB: DynamoDBCoordinationConfig{
+						TableName:       "veneer-coordination",
+						Region:          "us-west-2",
+						ClaimTTL:        5 * time.Minute,
+						RenewalInterval: 6 * time.Minute,
+					},
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "unsupported backend type",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "redis",
+					ClusterID: "prod-cluster",
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid backend type (random string)",
+			mutate: func(c *Config) {
+				c.Coordination = CoordinationConfig{
+					Backend:   "invalid-backend",
+					ClusterID: "prod-cluster",
+				}
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := baseConfig()
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestLoadCoordinationFromYAML tests loading coordination config from YAML file.
+func TestLoadCoordinationFromYAML(t *testing.T) {
+	tests := []struct {
+		name       string
+		configYAML string
+		wantErr    bool
+		validate   func(*testing.T, *Config)
+	}{
+		{
+			name: "coordination disabled",
+			configYAML: `
+prometheusUrl: "http://prometheus:9090"
+aws:
+  accountId: "123456789012"
+  region: "us-west-2"
+coordination:
+  backend: ""
+`,
+			wantErr: false,
+			validate: func(t *testing.T, c *Config) {
+				if c.Coordination.Backend != "" {
+					t.Errorf("Backend = %q, want empty", c.Coordination.Backend)
+				}
+			},
+		},
+		{
+			name: "valid dynamodb coordination",
+			configYAML: `
+prometheusUrl: "http://prometheus:9090"
+aws:
+  accountId: "123456789012"
+  region: "us-west-2"
+coordination:
+  backend: "dynamodb"
+  clusterId: "prod-us-west-2-cluster-1"
+  dynamodb:
+    tableName: "veneer-capacity-coordination"
+    region: "us-west-2"
+    claimTTL: 10m
+    renewalInterval: 5m
+`,
+			wantErr: false,
+			validate: func(t *testing.T, c *Config) {
+				if c.Coordination.Backend != "dynamodb" {
+					t.Errorf("Backend = %q, want %q", c.Coordination.Backend, "dynamodb")
+				}
+				if c.Coordination.ClusterID != "prod-us-west-2-cluster-1" {
+					t.Errorf("ClusterID = %q, want %q", c.Coordination.ClusterID, "prod-us-west-2-cluster-1")
+				}
+				if c.Coordination.DynamoDB.TableName != "veneer-capacity-coordination" {
+					t.Errorf("TableName = %q, want %q", c.Coordination.DynamoDB.TableName, "veneer-capacity-coordination")
+				}
+				if c.Coordination.DynamoDB.Region != "us-west-2" {
+					t.Errorf("Region = %q, want %q", c.Coordination.DynamoDB.Region, "us-west-2")
+				}
+				if c.Coordination.DynamoDB.ClaimTTL != 10*time.Minute {
+					t.Errorf("ClaimTTL = %v, want %v", c.Coordination.DynamoDB.ClaimTTL, 10*time.Minute)
+				}
+				if c.Coordination.DynamoDB.RenewalInterval != 5*time.Minute {
+					t.Errorf("RenewalInterval = %v, want %v", c.Coordination.DynamoDB.RenewalInterval, 5*time.Minute)
+				}
+			},
+		},
+		{
+			name: "dynamodb with cross-account role",
+			configYAML: `
+prometheusUrl: "http://prometheus:9090"
+aws:
+  accountId: "123456789012"
+  region: "us-west-2"
+coordination:
+  backend: "dynamodb"
+  clusterId: "staging-cluster"
+  dynamodb:
+    tableName: "veneer-coordination"
+    region: "us-east-1"
+    roleArn: "arn:aws:iam::987654321098:role/VeneerCoordinationRole"
+    claimTTL: 15m
+    renewalInterval: 7m
+`,
+			wantErr: false,
+			validate: func(t *testing.T, c *Config) {
+				if c.Coordination.DynamoDB.RoleArn != "arn:aws:iam::987654321098:role/VeneerCoordinationRole" {
+					t.Errorf("RoleArn = %q, want %q", c.Coordination.DynamoDB.RoleArn, "arn:aws:iam::987654321098:role/VeneerCoordinationRole")
+				}
+			},
+		},
+		{
+			name: "missing cluster ID fails validation",
+			configYAML: `
+prometheusUrl: "http://prometheus:9090"
+aws:
+  accountId: "123456789012"
+  region: "us-west-2"
+coordination:
+  backend: "dynamodb"
+  dynamodb:
+    tableName: "veneer-coordination"
+    region: "us-west-2"
+    claimTTL: 10m
+    renewalInterval: 5m
+`,
+			wantErr: true,
+		},
+		{
+			name: "invalid cluster ID fails validation",
+			configYAML: `
+prometheusUrl: "http://prometheus:9090"
+aws:
+  accountId: "123456789012"
+  region: "us-west-2"
+coordination:
+  backend: "dynamodb"
+  clusterId: "INVALID_CLUSTER"
+  dynamodb:
+    tableName: "veneer-coordination"
+    region: "us-west-2"
+    claimTTL: 10m
+    renewalInterval: 5m
+`,
+			wantErr: true,
+		},
+		{
+			name: "missing table name fails validation",
+			configYAML: `
+prometheusUrl: "http://prometheus:9090"
+aws:
+  accountId: "123456789012"
+  region: "us-west-2"
+coordination:
+  backend: "dynamodb"
+  clusterId: "prod-cluster"
+  dynamodb:
+    region: "us-west-2"
+    claimTTL: 10m
+    renewalInterval: 5m
+`,
+			wantErr: true,
+		},
+		{
+			name: "renewal interval >= claim TTL fails validation",
+			configYAML: `
+prometheusUrl: "http://prometheus:9090"
+aws:
+  accountId: "123456789012"
+  region: "us-west-2"
+coordination:
+  backend: "dynamodb"
+  clusterId: "prod-cluster"
+  dynamodb:
+    tableName: "veneer-coordination"
+    region: "us-west-2"
+    claimTTL: 10m
+    renewalInterval: 10m
+`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Create temporary config file
+			tmpDir := t.TempDir()
+			configPath := filepath.Join(tmpDir, "config.yaml")
+			if err := os.WriteFile(configPath, []byte(tt.configYAML), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			// Load config
+			cfg, err := Load(configPath)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Load() error = %v, wantErr %v", err, tt.wantErr)
+			}
+
+			// Run validation if provided
+			if !tt.wantErr && tt.validate != nil {
+				tt.validate(t, cfg)
+			}
+		})
+	}
+}
+
+// TestCoordinationPriority covers how a cluster's priority tier and optional
+// override resolve to the capacity ceiling it may claim up to.
+func TestCoordinationPriority(t *testing.T) {
+	t.Run("ceiling resolution", func(t *testing.T) {
+		tests := []struct {
+			priority string
+			override float64
+			want     float64
+		}{
+			{priority: "", want: 100},
+			{priority: PriorityHigh, want: 100},
+			{priority: PriorityMedium, want: 75},
+			{priority: PriorityLow, want: 50},
+			{priority: PriorityLow, override: 60, want: 60},
+			{priority: PriorityHigh, override: 90, want: 90},
+		}
+		for _, tt := range tests {
+			c := CoordinationConfig{Priority: tt.priority, PriorityCeilingPercent: tt.override}
+			if got := c.CapacityCeilingPercent(); got != tt.want {
+				t.Errorf("priority=%q override=%v: ceiling = %v, want %v", tt.priority, tt.override, got, tt.want)
+			}
+		}
+	})
+
+	t.Run("validation", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			priority string
+			override float64
+			wantErr  bool
+		}{
+			{name: "empty defaults to high", priority: ""},
+			{name: "high", priority: PriorityHigh},
+			{name: "medium", priority: PriorityMedium},
+			{name: "low", priority: PriorityLow},
+			{name: "override at upper bound", priority: PriorityLow, override: 100},
+			{name: "unknown tier", priority: "critical", wantErr: true},
+			{name: "tier is case sensitive", priority: "High", wantErr: true},
+			{name: "negative override", priority: PriorityLow, override: -1, wantErr: true},
+			{name: "override above 100", priority: PriorityLow, override: 101, wantErr: true},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := Config{
+					PrometheusURL: "http://prometheus:9090",
+					AWS:           AWSConfig{AccountID: "123456789012", Region: "us-west-2"},
+					Overlays:      validOverlayManagementConfig(),
+					Coordination: CoordinationConfig{
+						Backend:                "dynamodb",
+						ClusterID:              "prod-cluster",
+						Priority:               tt.priority,
+						PriorityCeilingPercent: tt.override,
+						DynamoDB: DynamoDBCoordinationConfig{
+							TableName:       "veneer-coordination",
+							Region:          "us-west-2",
+							ClaimTTL:        10 * time.Minute,
+							RenewalInterval: 5 * time.Minute,
+						},
+					},
+				}
+				if err := cfg.Validate(); (err != nil) != tt.wantErr {
+					t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
+				}
+			})
+		}
+	})
+
+	const baseYAML = `
+prometheusUrl: "http://prometheus:9090"
+aws:
+  accountId: "123456789012"
+  region: "us-west-2"
+coordination:
+  backend: "dynamodb"
+  clusterId: "batch-cluster"
+  dynamodb:
+    tableName: "veneer-coordination"
+    region: "us-west-2"
+`
+	load := func(t *testing.T, yaml string) *Config {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		return cfg
+	}
+
+	t.Run("load defaults to high", func(t *testing.T) {
+		cfg := load(t, baseYAML)
+		if cfg.Coordination.Priority != PriorityHigh || cfg.Coordination.CapacityCeilingPercent() != 100 {
+			t.Errorf("priority = %q ceiling = %v, want high/100",
+				cfg.Coordination.Priority, cfg.Coordination.CapacityCeilingPercent())
+		}
+	})
+
+	t.Run("load from yaml", func(t *testing.T) {
+		cfg := load(t, baseYAML+"  priority: low\n  priorityCeilingPercent: 40\n")
+		if cfg.Coordination.Priority != PriorityLow || cfg.Coordination.CapacityCeilingPercent() != 40 {
+			t.Errorf("priority = %q ceiling = %v, want low/40",
+				cfg.Coordination.Priority, cfg.Coordination.CapacityCeilingPercent())
+		}
+	})
+
+	t.Run("environment overrides", func(t *testing.T) {
+		t.Setenv(EnvCoordinationPriority, PriorityMedium)
+		t.Setenv(EnvCoordinationPriorityCeilingPercent, "70")
+		cfg := load(t, baseYAML+"  priority: low\n")
+		if cfg.Coordination.Priority != PriorityMedium || cfg.Coordination.CapacityCeilingPercent() != 70 {
+			t.Errorf("priority = %q ceiling = %v, want medium/70",
+				cfg.Coordination.Priority, cfg.Coordination.CapacityCeilingPercent())
+		}
+	})
+
+	t.Run("load rejects unknown tier", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(baseYAML+"  priority: urgent\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Error("Load() accepted unknown priority tier")
+		}
+	})
+}
+
+// TestCoordinationBorrowing covers the borrowing switch and demand TTL.
+func TestCoordinationBorrowing(t *testing.T) {
+	const baseYAML = `
+prometheusUrl: "http://prometheus:9090"
+aws:
+  accountId: "123456789012"
+  region: "us-west-2"
+coordination:
+  backend: "dynamodb"
+  clusterId: "batch-cluster"
+  priority: low
+  dynamodb:
+    tableName: "veneer-coordination"
+    region: "us-west-2"
+`
+	load := func(t *testing.T, yaml string) (*Config, error) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := load(t, baseYAML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.Coordination.BorrowIdleCapacity {
+			t.Error("BorrowIdleCapacity should default to true")
+		}
+		if cfg.Coordination.DynamoDB.DemandTTL != 10*time.Minute {
+			t.Errorf("DemandTTL = %v, want 10m", cfg.Coordination.DynamoDB.DemandTTL)
+		}
+	})
+
+	t.Run("yaml overrides", func(t *testing.T) {
+		yaml := strings.Replace(baseYAML, "  priority: low\n", "  priority: low\n  borrowIdleCapacity: false\n", 1) +
+			"    demandTTL: 15m\n"
+		cfg, err := load(t, yaml)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Coordination.BorrowIdleCapacity {
+			t.Error("BorrowIdleCapacity should be false when disabled in YAML")
+		}
+		if cfg.Coordination.DynamoDB.DemandTTL != 15*time.Minute {
+			t.Errorf("DemandTTL = %v, want 15m", cfg.Coordination.DynamoDB.DemandTTL)
+		}
+	})
+
+	t.Run("environment overrides", func(t *testing.T) {
+		t.Setenv(EnvCoordinationBorrowIdleCapacity, "false")
+		t.Setenv(EnvCoordinationDynamoDBDemandTTL, "20m")
+		cfg, err := load(t, baseYAML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Coordination.BorrowIdleCapacity || cfg.Coordination.DynamoDB.DemandTTL != 20*time.Minute {
+			t.Errorf("borrow = %v demandTTL = %v, want false/20m",
+				cfg.Coordination.BorrowIdleCapacity, cfg.Coordination.DynamoDB.DemandTTL)
+		}
+	})
+
+	t.Run("demand TTL below one minute rejected", func(t *testing.T) {
+		if _, err := load(t, baseYAML+"    demandTTL: 30s\n"); err == nil {
+			t.Error("Load() accepted demandTTL below 1 minute")
+		}
+	})
 }

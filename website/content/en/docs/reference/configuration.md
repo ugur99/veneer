@@ -50,6 +50,20 @@ overlays:
 
 preferences:
   enabled: true
+
+# Multi-cluster coordination (disabled when backend is empty)
+coordination:
+  backend: ""
+  clusterId: ""
+  priority: high
+  borrowIdleCapacity: true
+  dynamodb:
+    tableName: ""
+    region: ""
+    roleArn: ""
+    claimTTL: 10m
+    renewalInterval: 5m
+    demandTTL: 10m
 ```
 
 ## Core Settings
@@ -102,6 +116,28 @@ The floor and duration affect creation only. An existing Compute SP overlay is r
 | `preferences.enabled` | `true` | Process `veneer.io/preference.N` NodePool annotations |
 
 Higher overlay weights win when multiple overlays match an offering.
+
+## Multi-Cluster Coordination
+
+Coordinates Compute Savings Plan overlays across clusters that share one Savings Plan. See
+[Multi-Cluster Coordination]({{< relref "../concepts/coordination" >}}) for how claims, priority tiers and
+borrowing work.
+
+| YAML Key | Env Variable | Default | Description |
+|----------|--------------|---------|-------------|
+| `coordination.backend` | `VENEER_COORDINATION_BACKEND` | `""` | `dynamodb` to enable; empty runs each cluster independently |
+| `coordination.clusterId` | `VENEER_COORDINATION_CLUSTER_ID` | none | Required when enabled; unique per cluster, DNS-1123 label |
+| `coordination.priority` | `VENEER_COORDINATION_PRIORITY` | `high` | `high`, `medium` or `low`; ceilings 100%, 75%, 50% of available capacity |
+| `coordination.priorityCeilingPercent` | `VENEER_COORDINATION_PRIORITY_CEILING_PERCENT` | `0` (tier default) | Overrides this cluster's ceiling, `(0, 100]` |
+| `coordination.borrowIdleCapacity` | `VENEER_COORDINATION_BORROW_IDLE_CAPACITY` | `true` | Claim above the ceiling while no higher-priority cluster is waiting; give it back when one is |
+| `coordination.dynamodb.tableName` | `VENEER_COORDINATION_DYNAMODB_TABLE_NAME` | none | Required when backend is `dynamodb` |
+| `coordination.dynamodb.region` | `VENEER_COORDINATION_DYNAMODB_REGION` | none | Required when backend is `dynamodb` |
+| `coordination.dynamodb.roleArn` | `VENEER_COORDINATION_DYNAMODB_ROLE_ARN` | `""` | IAM role to assume for a table in another account |
+| `coordination.dynamodb.claimTTL` | `VENEER_COORDINATION_DYNAMODB_CLAIM_TTL` | `10m` | Claims expire if not renewed within this time |
+| `coordination.dynamodb.renewalInterval` | `VENEER_COORDINATION_DYNAMODB_RENEWAL_INTERVAL` | `5m` | How often active claims are renewed |
+| `coordination.dynamodb.demandTTL` | `VENEER_COORDINATION_DYNAMODB_DEMAND_TTL` | `10m` | How long a denied cluster blocks lower-priority borrowing; keep above the 5m reconcile interval |
+
+Each claim is `overlays.computeSavingsPlan.minRemainingCapacityDollars`.
 
 ## Environment Variables
 
@@ -162,3 +198,7 @@ Veneer validates configuration at startup:
 - Per-type price adjustments must be discounts strictly between `-100%` and `0%`.
 - Compute SP capacity floor and duration must be nonnegative.
 - Overlay weights must be nonnegative.
+- With `coordination.backend` set: `backend` must be `dynamodb`; `clusterId` must be a DNS-1123 label;
+  `priority` must be `high`, `medium` or `low`; `priorityCeilingPercent` must be between 0 and 100;
+  `dynamodb.tableName` and `dynamodb.region` are required; `claimTTL` and `renewalInterval` must be at least
+  1 minute with `renewalInterval` below `claimTTL`; `demandTTL` must be at least 1 minute.

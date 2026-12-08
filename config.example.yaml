@@ -98,3 +98,83 @@ overlays:
 
 preferences:
   enabled: true
+
+# Distributed coordination for multi-cluster deployments
+# When multiple Veneer instances share Savings Plans (via shared Prometheus),
+# coordination prevents over-provisioning by ensuring clusters atomically claim
+# capacity before creating overlays.
+coordination:
+  # Backend type: "dynamodb" or "" (empty = disabled, single-cluster mode)
+  # Default: "" (disabled)
+  # Can be overridden with VENEER_COORDINATION_BACKEND
+  backend: ""
+
+  # Cluster ID uniquely identifies this cluster (REQUIRED when backend is set)
+  # Must be a valid DNS-1123 label (lowercase alphanumeric plus hyphens)
+  # Examples: "prod-us-west-2-cluster-1", "staging-eu-west-1"
+  # Can be overridden with VENEER_COORDINATION_CLUSTER_ID
+  clusterId: "prod-us-west-2-cluster-1"
+
+  # Priority tier: "high", "medium" or "low"
+  # A cluster may only claim capacity while total claims across ALL clusters
+  # stay within its tier's ceiling of the available capacity:
+  #   high = 100% (default, unrestricted), medium = 75%, low = 50%
+  # Lower tiers stop claiming early, leaving headroom only higher tiers can use.
+  # Example: $150/hour available, $50 claims. Low clusters can hold at most $75
+  # (one claim); high clusters can fill the rest.
+  # Priority affects new claims only: claims already held are never taken away.
+  # Can be overridden with VENEER_COORDINATION_PRIORITY
+  priority: high
+
+  # Optional override of this cluster's ceiling percentage, range (0, 100].
+  # 0 or unset uses the tier default above.
+  # Can be overridden with VENEER_COORDINATION_PRIORITY_CEILING_PERCENT
+  # priorityCeilingPercent: 60
+
+  # Borrow idle headroom: let this cluster claim above its priority ceiling
+  # while no higher-priority cluster is waiting for capacity. Borrowed claims
+  # are given back (overlay deleted, then claim released) on the next reconcile
+  # after a higher-priority cluster is denied, so higher tiers may wait up to
+  # one reconcile interval (5m). Never exceeds the total available capacity.
+  # Has no effect for priority: high (ceiling already 100%).
+  # Default: true
+  # Can be overridden with VENEER_COORDINATION_BORROW_IDLE_CAPACITY
+  borrowIdleCapacity: true
+
+  # DynamoDB configuration (used when backend: "dynamodb")
+  dynamodb:
+    # DynamoDB table name for storing capacity claims
+    # REQUIRED when backend is "dynamodb"
+    # Can be overridden with VENEER_COORDINATION_DYNAMODB_TABLE_NAME
+    tableName: "veneer-capacity-coordination"
+
+    # AWS region where the DynamoDB table exists
+    # REQUIRED when backend is "dynamodb"
+    # Can be overridden with VENEER_COORDINATION_DYNAMODB_REGION
+    region: "us-west-2"
+
+    # IAM role ARN to assume for cross-account DynamoDB access (optional)
+    # If empty, uses the cluster's default AWS credentials
+    # Use this when the DynamoDB table is in a different AWS account
+    # Example: "arn:aws:iam::123456789012:role/VeneerCoordinationRole"
+    # Can be overridden with VENEER_COORDINATION_DYNAMODB_ROLE_ARN
+    roleArn: ""
+
+    # Claim TTL: how long claims remain valid before expiring
+    # Default: 10m (10 minutes)
+    # Must be greater than renewalInterval
+    # Can be overridden with VENEER_COORDINATION_DYNAMODB_CLAIM_TTL
+    claimTTL: 10m
+
+    # Renewal interval: how often active claims are renewed
+    # Default: 5m (5 minutes) - matches reconciliation interval
+    # Must be less than claimTTL to prevent expiration
+    # Can be overridden with VENEER_COORDINATION_DYNAMODB_RENEWAL_INTERVAL
+    renewalInterval: 5m
+
+    # Demand TTL: how long a denied cluster blocks lower-priority borrowing.
+    # Denied clusters refresh their demand every reconcile (5m), so keep this
+    # above that interval to avoid demand flickering on and off.
+    # Default: 10m, minimum 1m
+    # Can be overridden with VENEER_COORDINATION_DYNAMODB_DEMAND_TTL
+    demandTTL: 10m

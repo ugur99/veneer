@@ -54,6 +54,17 @@ const (
 	KeyOverlayNamingEC2InstanceSPPrefix             = "overlays.naming.ec2InstanceSavingsPlanPrefix"
 	KeyOverlayNamingComputeSPPrefix                 = "overlays.naming.computeSavingsPlanPrefix"
 	KeyPreferencesEnabled                           = "preferences.enabled"
+	KeyCoordinationBackend                          = "coordination.backend"
+	KeyCoordinationClusterID                        = "coordination.clusterId"
+	KeyCoordinationPriority                         = "coordination.priority"
+	KeyCoordinationPriorityCeilingPercent           = "coordination.priorityCeilingPercent"
+	KeyCoordinationBorrowIdleCapacity               = "coordination.borrowIdleCapacity"
+	KeyCoordinationDynamoDBDemandTTL                = "coordination.dynamodb.demandTTL"
+	KeyCoordinationDynamoDBTableName                = "coordination.dynamodb.tableName"
+	KeyCoordinationDynamoDBRegion                   = "coordination.dynamodb.region"
+	KeyCoordinationDynamoDBRoleArn                  = "coordination.dynamodb.roleArn"
+	KeyCoordinationDynamoDBClaimTTL                 = "coordination.dynamodb.claimTTL"
+	KeyCoordinationDynamoDBRenewalInterval          = "coordination.dynamodb.renewalInterval"
 )
 
 // Environment variable name constants.
@@ -73,6 +84,17 @@ const (
 	EnvOverlayComputeSavingsPlanPriceAdjustment     = "VENEER_OVERLAY_COMPUTE_SAVINGS_PLAN_PRICE_ADJUSTMENT"
 	EnvOverlayComputeSPMinRemainingCapacityDollars  = "VENEER_OVERLAY_COMPUTE_SAVINGS_PLAN_MIN_REMAINING_CAPACITY_DOLLARS"
 	EnvOverlayComputeSPMinBelowThresholdDuration    = "VENEER_OVERLAY_COMPUTE_SAVINGS_PLAN_MIN_BELOW_THRESHOLD_DURATION"
+	EnvCoordinationBackend                          = "VENEER_COORDINATION_BACKEND"
+	EnvCoordinationClusterID                        = "VENEER_COORDINATION_CLUSTER_ID"
+	EnvCoordinationPriority                         = "VENEER_COORDINATION_PRIORITY"
+	EnvCoordinationPriorityCeilingPercent           = "VENEER_COORDINATION_PRIORITY_CEILING_PERCENT"
+	EnvCoordinationBorrowIdleCapacity               = "VENEER_COORDINATION_BORROW_IDLE_CAPACITY"
+	EnvCoordinationDynamoDBDemandTTL                = "VENEER_COORDINATION_DYNAMODB_DEMAND_TTL"
+	EnvCoordinationDynamoDBTableName                = "VENEER_COORDINATION_DYNAMODB_TABLE_NAME"
+	EnvCoordinationDynamoDBRegion                   = "VENEER_COORDINATION_DYNAMODB_REGION"
+	EnvCoordinationDynamoDBRoleArn                  = "VENEER_COORDINATION_DYNAMODB_ROLE_ARN"
+	EnvCoordinationDynamoDBClaimTTL                 = "VENEER_COORDINATION_DYNAMODB_CLAIM_TTL"
+	EnvCoordinationDynamoDBRenewalInterval          = "VENEER_COORDINATION_DYNAMODB_RENEWAL_INTERVAL"
 	EnvPrefix                                       = "VENEER"
 )
 
@@ -98,7 +120,31 @@ const (
 	DefaultOverlayNamingEC2InstanceSPPrefix             = "cost-aware-ec2-sp"     // EC2 Instance SP overlay name prefix
 	DefaultOverlayNamingComputeSPPrefix                 = "cost-aware-compute-sp" // Compute SP overlay name prefix
 	DefaultPreferencesEnabled                           = true
+	DefaultCoordinationPriority                         = PriorityHigh // Unrestricted, matching pre-priority behavior
+	DefaultCoordinationBorrowIdleCapacity               = true
+	DefaultCoordinationDynamoDBClaimTTL                 = 10 * time.Minute // Claim expires after 10 minutes
+	DefaultCoordinationDynamoDBDemandTTL                = 10 * time.Minute // 2x the reconcile interval
+	DefaultCoordinationDynamoDBRenewalInterval          = 5 * time.Minute  // Renew claims every 5 minutes
 )
+
+// Coordination priority tiers. A cluster may only claim Savings Plan capacity
+// while the total claimed by all clusters stays within its tier's ceiling
+// percentage of the available capacity. Lower tiers stop claiming earlier,
+// leaving headroom that only higher tiers can use.
+const (
+	PriorityHigh   = "high"
+	PriorityMedium = "medium"
+	PriorityLow    = "low"
+)
+
+// priorityCeilingPercents are the default ceilings per tier. They are deliberately
+// coarse: the goal is a predictable reserve for important clusters, not a
+// precise allocation. Operators can override a cluster's ceiling directly.
+var priorityCeilingPercents = map[string]float64{
+	PriorityHigh:   100,
+	PriorityMedium: 75,
+	PriorityLow:    50,
+}
 
 // Config represents the complete controller configuration.
 type Config struct {
@@ -123,6 +169,11 @@ type Config struct {
 
 	// Preferences configures instance preference overlay behavior.
 	Preferences PreferencesConfig `yaml:"preferences,omitempty"`
+
+	// Coordination configures distributed coordination for multi-cluster deployments.
+	// When enabled, multiple Veneer instances can coordinate capacity claims to prevent
+	// over-provisioning when sharing Savings Plans or Reserved Instances across clusters.
+	Coordination CoordinationConfig `yaml:"coordination,omitempty"`
 }
 
 // PreferencesConfig controls preference-based NodeOverlay generation.
@@ -281,6 +332,111 @@ type OverlayNamingConfig struct {
 	ComputeSavingsPlanPrefix string `yaml:"computeSavingsPlanPrefix,omitempty"`
 }
 
+// CoordinationConfig controls distributed coordination for multi-cluster deployments.
+//
+// In multi-cluster environments where multiple Veneer instances share the same Savings Plans
+// or Reserved Instances (via shared Prometheus/Lumina metrics), coordination prevents
+// over-provisioning by ensuring clusters atomically claim capacity before creating overlays.
+//
+// When disabled (backend: ""), each cluster operates independently (single-cluster mode).
+type CoordinationConfig struct {
+	// Backend specifies the coordination backend type.
+	// Supported values: "dynamodb", "" (empty = disabled, single-cluster mode)
+	// Default: "" (disabled)
+	Backend string `yaml:"backend,omitempty"`
+
+	// ClusterID uniquely identifies this cluster across all coordinating instances.
+	// REQUIRED when coordination is enabled (backend != "").
+	// Must be a valid DNS-1123 label (lowercase alphanumeric plus hyphens).
+	//
+	// Examples: "prod-us-west-2-cluster-1", "staging-eu-west-1"
+	ClusterID string `yaml:"clusterId,omitempty"`
+
+	// Priority is this cluster's tier: "high", "medium" or "low".
+	// Default: "high" (may fill 100% of available capacity, i.e. no restriction).
+	//
+	// Priority only affects admission of new claims. Claims already held are
+	// never taken away from a lower-priority cluster.
+	Priority string `yaml:"priority,omitempty"`
+
+	// PriorityCeilingPercent overrides the tier's default ceiling (high=100,
+	// medium=75, low=50). This cluster may only claim while total claims across
+	// all clusters stay within this percentage of available capacity.
+	// Zero means "use the tier default". Valid range when set: (0, 100].
+	PriorityCeilingPercent float64 `yaml:"priorityCeilingPercent,omitempty"`
+
+	// BorrowIdleCapacity lets this cluster claim beyond its priority ceiling while
+	// no higher-priority cluster is asking for capacity. Borrowed claims are given
+	// back (overlay deleted, claim released) on the next reconcile after a
+	// higher-priority cluster is denied capacity.
+	// Default: true when loaded from config. Has no effect for the high tier,
+	// whose ceiling is already 100%.
+	BorrowIdleCapacity bool `yaml:"borrowIdleCapacity,omitempty"`
+
+	// DynamoDB configuration (used when backend: "dynamodb")
+	DynamoDB DynamoDBCoordinationConfig `yaml:"dynamodb,omitempty"`
+}
+
+// CapacityCeilingPercent returns the effective ceiling for this cluster: the
+// explicit override if set, otherwise the default for its priority tier.
+// An empty tier means the default ("high", 100%). Unknown tiers also fall back
+// to 100%, which can only happen when coordination is disabled because
+// Validate rejects them otherwise.
+func (c CoordinationConfig) CapacityCeilingPercent() float64 {
+	if c.PriorityCeilingPercent > 0 {
+		return c.PriorityCeilingPercent
+	}
+	if ceiling, ok := priorityCeilingPercents[c.Priority]; ok {
+		return ceiling
+	}
+	return 100
+}
+
+// DynamoDBCoordinationConfig configures DynamoDB-based distributed coordination.
+//
+// DynamoDB provides atomic capacity claims via conditional writes and automatic claim
+// expiration via TTL. This is the recommended coordination backend for AWS environments.
+type DynamoDBCoordinationConfig struct {
+	// TableName is the DynamoDB table name for storing capacity claims.
+	// REQUIRED when coordination backend is "dynamodb".
+	//
+	// Example: "veneer-capacity-coordination"
+	TableName string `yaml:"tableName,omitempty"`
+
+	// Region is the AWS region where the DynamoDB table exists.
+	// REQUIRED when coordination backend is "dynamodb".
+	//
+	// Example: "us-west-2"
+	Region string `yaml:"region,omitempty"`
+
+	// RoleArn is the IAM role ARN to assume for cross-account DynamoDB access.
+	// Optional: if empty, uses the cluster's default AWS credentials.
+	//
+	// Use this when the DynamoDB table is in a different AWS account than the cluster.
+	//
+	// Example: "arn:aws:iam::123456789012:role/VeneerCoordinationRole"
+	RoleArn string `yaml:"roleArn,omitempty"`
+
+	// ClaimTTL is how long capacity claims remain valid before expiring.
+	// Claims are automatically deleted by DynamoDB TTL after expiration.
+	//
+	// Default: 10m (10 minutes)
+	// Must be greater than RenewalInterval to allow for renewal before expiration.
+	ClaimTTL time.Duration `yaml:"claimTTL,omitempty"`
+
+	// RenewalInterval is how often active claims are renewed (ExpiresAt updated).
+	// MUST be less than ClaimTTL to prevent claim expiration.
+	//
+	// Default: 5m (5 minutes) - matches reconciliation interval
+	RenewalInterval time.Duration `yaml:"renewalInterval,omitempty"`
+
+	// DemandTTL is how long a capacity denial keeps lower-priority clusters from
+	// borrowing. A denied cluster refreshes its demand on every reconcile, so this
+	// must exceed the reconcile interval (5m).
+	// Default: 10m
+	DemandTTL time.Duration `yaml:"demandTTL,omitempty"`
+}
+
 // Load loads configuration from a YAML file and validates it.
 //
 // Configuration precedence (highest to lowest):
@@ -314,6 +470,11 @@ func Load(path string) (*Config, error) {
 	v.SetDefault(KeyOverlayNamingEC2InstanceSPPrefix, DefaultOverlayNamingEC2InstanceSPPrefix)
 	v.SetDefault(KeyOverlayNamingComputeSPPrefix, DefaultOverlayNamingComputeSPPrefix)
 	v.SetDefault(KeyPreferencesEnabled, DefaultPreferencesEnabled)
+	v.SetDefault(KeyCoordinationPriority, DefaultCoordinationPriority)
+	v.SetDefault(KeyCoordinationBorrowIdleCapacity, DefaultCoordinationBorrowIdleCapacity)
+	v.SetDefault(KeyCoordinationDynamoDBClaimTTL, DefaultCoordinationDynamoDBClaimTTL)
+	v.SetDefault(KeyCoordinationDynamoDBDemandTTL, DefaultCoordinationDynamoDBDemandTTL)
+	v.SetDefault(KeyCoordinationDynamoDBRenewalInterval, DefaultCoordinationDynamoDBRenewalInterval)
 
 	// Enable environment variable overrides with VENEER_ prefix
 	v.SetEnvPrefix(EnvPrefix)
@@ -332,6 +493,17 @@ func Load(path string) (*Config, error) {
 	_ = v.BindEnv(KeyOverlayComputeSavingsPlanPriceAdjustment, EnvOverlayComputeSavingsPlanPriceAdjustment)
 	_ = v.BindEnv(KeyOverlayComputeSPMinRemainingCapacityDollars, EnvOverlayComputeSPMinRemainingCapacityDollars)
 	_ = v.BindEnv(KeyOverlayComputeSPMinBelowThresholdDuration, EnvOverlayComputeSPMinBelowThresholdDuration)
+	_ = v.BindEnv(KeyCoordinationBackend, EnvCoordinationBackend)
+	_ = v.BindEnv(KeyCoordinationClusterID, EnvCoordinationClusterID)
+	_ = v.BindEnv(KeyCoordinationPriority, EnvCoordinationPriority)
+	_ = v.BindEnv(KeyCoordinationPriorityCeilingPercent, EnvCoordinationPriorityCeilingPercent)
+	_ = v.BindEnv(KeyCoordinationBorrowIdleCapacity, EnvCoordinationBorrowIdleCapacity)
+	_ = v.BindEnv(KeyCoordinationDynamoDBDemandTTL, EnvCoordinationDynamoDBDemandTTL)
+	_ = v.BindEnv(KeyCoordinationDynamoDBTableName, EnvCoordinationDynamoDBTableName)
+	_ = v.BindEnv(KeyCoordinationDynamoDBRegion, EnvCoordinationDynamoDBRegion)
+	_ = v.BindEnv(KeyCoordinationDynamoDBRoleArn, EnvCoordinationDynamoDBRoleArn)
+	_ = v.BindEnv(KeyCoordinationDynamoDBClaimTTL, EnvCoordinationDynamoDBClaimTTL)
+	_ = v.BindEnv(KeyCoordinationDynamoDBRenewalInterval, EnvCoordinationDynamoDBRenewalInterval)
 
 	// Read configuration file
 	if err := v.ReadInConfig(); err != nil {
@@ -465,6 +637,84 @@ func (c *Config) Validate() error {
 			"compute savings plan weight must be non-negative, got %d",
 			c.Overlays.Weights.ComputeSavingsPlan,
 		)
+	}
+
+	// Validate coordination configuration
+	if c.Coordination.Backend != "" {
+		// ClusterID is required when coordination is enabled
+		if c.Coordination.ClusterID == "" {
+			return fmt.Errorf(
+				"coordination.clusterId is required when coordination.backend is set",
+			)
+		}
+
+		// Validate cluster ID format (must be valid DNS-1123 label)
+		if errors := validation.IsDNS1123Label(c.Coordination.ClusterID); len(errors) > 0 {
+			return fmt.Errorf(
+				"coordination.clusterId must be a valid DNS-1123 label (lowercase alphanumeric plus hyphens), got %q: %s",
+				c.Coordination.ClusterID,
+				errors[0],
+			)
+		}
+
+		// Empty means the default tier ("high"); Load fills it in, but configs
+		// built in code may leave it unset.
+		if _, ok := priorityCeilingPercents[c.Coordination.Priority]; !ok && c.Coordination.Priority != "" {
+			return fmt.Errorf(
+				"coordination.priority must be one of %q, %q or %q, got %q",
+				PriorityHigh, PriorityMedium, PriorityLow, c.Coordination.Priority,
+			)
+		}
+		if ceiling := c.Coordination.PriorityCeilingPercent; ceiling < 0 || ceiling > 100 {
+			return fmt.Errorf(
+				"coordination.priorityCeilingPercent must be between 0 (tier default) and 100, got %v",
+				ceiling,
+			)
+		}
+
+		// DynamoDB-specific validation
+		if c.Coordination.Backend == "dynamodb" {
+			if c.Coordination.DynamoDB.TableName == "" {
+				return fmt.Errorf(
+					"coordination.dynamodb.tableName is required when coordination.backend is 'dynamodb'",
+				)
+			}
+			if c.Coordination.DynamoDB.Region == "" {
+				return fmt.Errorf(
+					"coordination.dynamodb.region is required when coordination.backend is 'dynamodb'",
+				)
+			}
+			if c.Coordination.DynamoDB.ClaimTTL < time.Minute {
+				return fmt.Errorf(
+					"coordination.dynamodb.claimTTL must be at least 1 minute, got %s",
+					c.Coordination.DynamoDB.ClaimTTL,
+				)
+			}
+			if c.Coordination.DynamoDB.RenewalInterval >= c.Coordination.DynamoDB.ClaimTTL {
+				return fmt.Errorf(
+					"coordination.dynamodb.renewalInterval (%s) must be less than claimTTL (%s) to prevent claim expiration",
+					c.Coordination.DynamoDB.RenewalInterval,
+					c.Coordination.DynamoDB.ClaimTTL,
+				)
+			}
+			// Zero means "use the default" for configs built in code.
+			if ttl := c.Coordination.DynamoDB.DemandTTL; ttl != 0 && ttl < time.Minute {
+				return fmt.Errorf(
+					"coordination.dynamodb.demandTTL must be at least 1 minute, got %s", ttl,
+				)
+			}
+			if c.Coordination.DynamoDB.RenewalInterval < time.Minute {
+				return fmt.Errorf(
+					"coordination.dynamodb.renewalInterval must be at least 1 minute, got %s",
+					c.Coordination.DynamoDB.RenewalInterval,
+				)
+			}
+		} else {
+			return fmt.Errorf(
+				"coordination.backend must be 'dynamodb' or empty (got %q)",
+				c.Coordination.Backend,
+			)
+		}
 	}
 
 	return nil

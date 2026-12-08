@@ -25,6 +25,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/nextdoor/veneer/pkg/config"
+	"github.com/nextdoor/veneer/pkg/coordination"
 	veneermetrics "github.com/nextdoor/veneer/pkg/metrics"
 	"github.com/nextdoor/veneer/pkg/overlay"
 	"github.com/nextdoor/veneer/pkg/preference"
@@ -64,6 +65,10 @@ type MetricsReconciler struct {
 	// Generator creates NodeOverlay specs from decisions
 	Generator *overlay.Generator
 
+	// Coordinator manages distributed capacity claims for multi-cluster coordination.
+	// When coordination is disabled, this will be a NoopCoordinator.
+	Coordinator coordination.Coordinator
+
 	// Client is the Kubernetes client for managing NodeOverlay resources
 	Client client.Client
 
@@ -94,6 +99,30 @@ func (r *MetricsReconciler) Start(ctx context.Context) error {
 
 	ticker := time.NewTicker(r.Interval)
 	defer ticker.Stop()
+
+	// Start claim renewal goroutine if coordination is enabled
+	if r.Coordinator != nil && r.Config.Coordination.Backend != "" {
+		renewalInterval := r.Config.Coordination.DynamoDB.RenewalInterval
+		if renewalInterval == 0 {
+			renewalInterval = 5 * time.Minute
+		}
+
+		renewalTicker := time.NewTicker(renewalInterval)
+		defer renewalTicker.Stop()
+
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-renewalTicker.C:
+					r.renewActiveClaims(ctx)
+				}
+			}
+		}()
+
+		r.Logger.Info("Claim renewal goroutine started", "renewal_interval", renewalInterval)
+	}
 
 	// Run once immediately on startup
 	r.runReconcileWithMetrics(ctx)
@@ -334,6 +363,54 @@ func (r *MetricsReconciler) analyzeComputeSavingsPlans(ctx context.Context) ([]o
 	}
 
 	decision := r.DecisionEngine.AnalyzeComputeSavingsPlan(agg)
+
+	// Distributed coordination: an overlay may only exist while this cluster holds
+	// an active claim. A claim from an earlier reconcile is kept (the renewal loop
+	// extends it); only clusters without one compete for new capacity. Treating
+	// our own existing claim as a denial would delete the overlay every other
+	// reconcile.
+	if r.Coordinator != nil && decision.ShouldExist {
+		claim, err := r.activeClaim(ctx, decision)
+		if err != nil {
+			r.Logger.Error(err, "Failed to check existing capacity claim", "overlay", decision.Name)
+			// Fail closed: without knowing whether we hold capacity, creating or
+			// keeping the overlay could over-commit the shared Savings Plan.
+			decision.ShouldExist = false
+			decision.Reason = fmt.Sprintf("coordination error: %v", err)
+		} else if claim != nil {
+			if claim.Borrowed && r.higherPriorityWaiting(ctx, decision) {
+				// Give borrowed headroom back: the delete path removes the overlay
+				// first and only then releases the claim, so capacity is never
+				// double-counted while the overlay still exists.
+				r.Logger.Info("Yielding borrowed capacity to higher-priority demand", "overlay", decision.Name)
+				decision.ShouldExist = false
+				decision.Reason = "yielding borrowed capacity to higher-priority demand"
+			} else {
+				r.Logger.V(1).Info("Capacity claim already held", "overlay", decision.Name, "borrowed", claim.Borrowed)
+			}
+		} else if claimResult, err := r.attemptCapacityClaim(ctx, decision, agg.TotalRemainingCapacity); err != nil {
+			r.Logger.Error(err, "Failed to claim capacity", "overlay", decision.Name)
+			// Fall back to not creating overlay on coordination failure
+			decision.ShouldExist = false
+			decision.Reason = fmt.Sprintf("coordination error: %v", err)
+		} else if !claimResult.Claimed {
+			r.Logger.Info("Capacity claim denied",
+				"overlay", decision.Name,
+				"priority", r.Config.Coordination.Priority,
+				"denied_by", claimResult.DeniedBy,
+				"reason", claimResult.Reason,
+				"total_claimed", claimResult.TotalClaimed)
+			decision.ShouldExist = false
+			decision.Reason = claimResult.Reason
+		} else {
+			r.Logger.Info("Capacity claimed successfully",
+				"overlay", decision.Name,
+				"priority", r.Config.Coordination.Priority,
+				"borrowed", claimResult.Borrowed,
+				"claimed_amount", claimResult.Amount,
+				"total_claimed", claimResult.TotalClaimed)
+		}
+	}
 
 	// Record decision metric
 	if r.Metrics != nil {
@@ -825,6 +902,33 @@ func (r *MetricsReconciler) applyOverlays(ctx context.Context, overlays []overla
 				errorCount++
 				continue
 			}
+
+			// Release capacity claim after successful deletion
+			if r.Coordinator != nil {
+				startTime := time.Now()
+				if err := r.Coordinator.ReleaseClaim(ctx, r.Config.Coordination.ClusterID, string(gen.Decision.CapacityType)); err != nil {
+					r.Logger.Error(err, "Failed to release capacity claim",
+						"overlay", gen.Decision.Name,
+						"capacity_type", gen.Decision.CapacityType)
+					// Don't fail the deletion - overlay is already deleted
+					if r.Metrics != nil {
+						r.Metrics.RecordCoordinationError("release_failed")
+					}
+				} else {
+					// Claim released successfully
+					if r.Metrics != nil {
+						duration := time.Since(startTime).Seconds()
+						r.Metrics.RecordCoordinationOperation("release", duration)
+						// Clear the claimed capacity metric
+						r.Metrics.SetCoordinationClaimedCapacity(
+							r.Config.Coordination.ClusterID,
+							string(gen.Decision.CapacityType),
+							0,
+						)
+					}
+				}
+			}
+
 			if r.Metrics != nil {
 				r.Metrics.RecordOverlayOperation(veneermetrics.OperationDelete, capacityType)
 			}
@@ -843,4 +947,171 @@ func (r *MetricsReconciler) applyOverlays(ctx context.Context, overlays []overla
 		"deleted", deleteCount,
 		"errors", errorCount,
 	)
+}
+
+// activeClaim returns this cluster's unexpired claim for the decision's
+// capacity type, or nil if it holds none.
+func (r *MetricsReconciler) activeClaim(ctx context.Context, decision overlay.Decision) (*coordination.Claim, error) {
+	claim, err := r.Coordinator.GetMyClaim(ctx, r.Config.Coordination.ClusterID, string(decision.CapacityType))
+	if err != nil {
+		return nil, err
+	}
+	// Whole-second comparison matches how the coordinator stores and expires claims.
+	if claim == nil || claim.ExpiresAt.Unix() < time.Now().Unix() {
+		return nil, nil
+	}
+	return claim, nil
+}
+
+// higherPriorityWaiting reports whether a cluster with a higher priority
+// ceiling is waiting for capacity this cluster borrowed.
+//
+// Errors keep the borrowed claim: borrowing never risks over-committing the
+// Savings Plan, so failing open here only delays giving capacity back.
+func (r *MetricsReconciler) higherPriorityWaiting(ctx context.Context, decision overlay.Decision) bool {
+	waiting, err := r.Coordinator.HigherPriorityDemand(ctx, string(decision.CapacityType),
+		r.Config.Coordination.CapacityCeilingPercent())
+	if err != nil {
+		r.Logger.Error(err, "Failed to check higher-priority demand; keeping borrowed claim", "overlay", decision.Name)
+		return false
+	}
+	return waiting
+}
+
+// attemptCapacityClaim tries to claim capacity before creating an overlay.
+//
+// This ensures that in multi-cluster environments, only one cluster at a time
+// can create an overlay for a given capacity type, preventing over-provisioning.
+func (r *MetricsReconciler) attemptCapacityClaim(
+	ctx context.Context,
+	decision overlay.Decision,
+	totalRemaining float64,
+) (*coordination.ClaimResult, error) {
+	// Calculate claim amount based on strategy
+	claimAmount := r.calculateClaimAmount(totalRemaining)
+
+	// Track claim operation duration
+	startTime := time.Now()
+
+	// Try to claim capacity
+	result, err := r.Coordinator.TryClaim(ctx, coordination.ClaimRequest{
+		ClusterID:       r.Config.Coordination.ClusterID,
+		CapacityType:    string(decision.CapacityType),
+		RequestedAmount: claimAmount,
+		// Lumina's remaining capacity is the pool every cluster shares; the
+		// coordinator admits this claim only if all active claims still fit in it.
+		AvailableCapacity: totalRemaining,
+		// Lower priority tiers stop claiming before the pool is full, leaving
+		// headroom that only higher tiers can use.
+		Priority:               r.Config.Coordination.Priority,
+		CapacityCeilingPercent: r.Config.Coordination.CapacityCeilingPercent(),
+		AllowBorrowing:         r.Config.Coordination.BorrowIdleCapacity,
+		OverlayName:            decision.Name,
+		ExpiresAt:              time.Now().Add(r.Config.Coordination.DynamoDB.ClaimTTL),
+	})
+
+	// Record metrics
+	if r.Metrics != nil {
+		duration := time.Since(startTime).Seconds()
+		r.Metrics.RecordCoordinationOperation("claim", duration)
+
+		if err != nil {
+			// Infrastructure error
+			r.Metrics.RecordCoordinationClaimAttempt(
+				r.Config.Coordination.ClusterID,
+				string(decision.CapacityType),
+				"error",
+			)
+			r.Metrics.RecordCoordinationError("claim_failed")
+		} else if result.Claimed {
+			// Claim succeeded. Borrowed claims are reported separately because
+			// they will be given back when higher tiers need the capacity.
+			outcome := "success"
+			if result.Borrowed {
+				outcome = "success_borrowed"
+			}
+			r.Metrics.RecordCoordinationClaimAttempt(
+				r.Config.Coordination.ClusterID,
+				string(decision.CapacityType),
+				outcome,
+			)
+			r.Metrics.SetCoordinationClaimedCapacity(
+				r.Config.Coordination.ClusterID,
+				string(decision.CapacityType),
+				result.Amount,
+			)
+			r.Metrics.SetCoordinationTotalClaimed(
+				string(decision.CapacityType),
+				result.TotalClaimed,
+			)
+		} else {
+			// Claim denied. Priority denials are reported separately so operators
+			// can tell "pool is full" from "pool is reserved for higher tiers".
+			outcome := "denied"
+			if result.DeniedBy == coordination.DenialPriorityCeiling {
+				outcome = "denied_priority"
+			}
+			r.Metrics.RecordCoordinationClaimAttempt(
+				r.Config.Coordination.ClusterID,
+				string(decision.CapacityType),
+				outcome,
+			)
+			r.Metrics.SetCoordinationTotalClaimed(
+				string(decision.CapacityType),
+				result.TotalClaimed,
+			)
+		}
+	}
+
+	return result, err
+}
+
+// calculateClaimAmount determines how much capacity to claim.
+//
+// Strategy: Fixed amount (simple and predictable)
+// Each cluster claims exactly MinRemainingCapacityDollars (default $50/hour).
+//
+// This prevents starvation and ensures fair distribution across clusters.
+// Future enhancement: could support proportional claims based on config.
+func (r *MetricsReconciler) calculateClaimAmount(totalRemaining float64) float64 {
+	// Use MinRemainingCapacityDollars as the claim size
+	minClaim := r.Config.Overlays.ComputeSavingsPlan.MinRemainingCapacityDollars
+
+	// Claim the minimum of (totalRemaining, minClaim)
+	if totalRemaining >= minClaim {
+		return minClaim
+	}
+	return totalRemaining
+}
+
+// renewActiveClaims renews all active claims for this cluster.
+//
+// This is called periodically (e.g., every 5 minutes) to extend the TTL
+// of active claims and prevent them from expiring while overlays exist.
+func (r *MetricsReconciler) renewActiveClaims(ctx context.Context) {
+	// Check if Compute SP overlay exists
+	computeOverlayName := r.Config.Overlays.Naming.ComputeSavingsPlanPrefix
+	if computeOverlayName == "" {
+		computeOverlayName = config.DefaultOverlayNamingComputeSPPrefix
+	}
+	computeOverlayName = fmt.Sprintf("%s-global", computeOverlayName)
+
+	existing := &karpenterv1alpha1.NodeOverlay{}
+	err := r.Client.Get(ctx, client.ObjectKey{Name: computeOverlayName}, existing)
+	if err == nil && existing.Labels[overlay.LabelManagedBy] == overlay.LabelManagedByValue {
+		// Overlay exists, renew claim
+		startTime := time.Now()
+		if err := r.Coordinator.RenewClaim(ctx, r.Config.Coordination.ClusterID, string(overlay.CapacityTypeComputeSavingsPlan)); err != nil {
+			r.Logger.Error(err, "Failed to renew capacity claim", "overlay", computeOverlayName)
+			if r.Metrics != nil {
+				r.Metrics.RecordCoordinationError("renew_failed")
+			}
+		} else {
+			r.Logger.V(1).Info("Renewed capacity claim", "overlay", computeOverlayName)
+			if r.Metrics != nil {
+				duration := time.Since(startTime).Seconds()
+				r.Metrics.RecordCoordinationOperation("renew", duration)
+			}
+		}
+	}
 }

@@ -14,3 +14,4 @@ The pages in this section cover:
 - **[Instance Selection Deep Dive]({{< relref "instance-selection" >}})** -- How Karpenter translates NodeOverlay price adjustments into AWS CreateFleet Priority values, and how allocation strategies affect the final instance choice.
 - **[Bin-Packing and NodeOverlay]({{< relref "binpacking" >}})** -- How Karpenter's bin-packing step can filter out instance types before NodeOverlay price adjustments take effect, and what that means for provisioning outcomes.
 - **[Instance Preferences]({{< relref "preferences" >}})** -- How to use `veneer.io/preference.N` annotations on NodePools to express instance type preferences independent of cost data.
+- **[Multi-Cluster Coordination]({{< relref "coordination" >}})** -- How clusters sharing one Savings Plan claim capacity through DynamoDB without over-committing it, including priority tiers and borrowing.
