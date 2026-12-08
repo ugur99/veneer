@@ -52,6 +52,17 @@ func TestSanitizeReason(t *testing.T) {
 			reason: "3 reserved instances available",
 			want:   ReasonRIAvailable,
 		},
+		{
+			name: "reserved for higher priority",
+			reason: "capacity reserved for higher-priority clusters " +
+				"(priority low, ceiling 50% = $75.00/hour, $50.00/hour already claimed, requested $50.00/hour)",
+			want: ReasonReservedForHigherPriority,
+		},
+		{
+			name:   "yielded to higher priority",
+			reason: "yielding borrowed capacity to higher-priority demand",
+			want:   ReasonYieldedToHigherPriority,
+		},
 		{name: "unknown", reason: "unrecognized state", want: ReasonUnknown},
 	}
 

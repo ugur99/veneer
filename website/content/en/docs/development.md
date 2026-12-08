@@ -207,6 +207,29 @@ Integration tests validate end-to-end behavior with mock Prometheus servers and 
 
 Integration tests use mock servers and test fixtures, so they don't require a real cluster.
 
+### Multi-Cluster Coordination Tests
+
+[Multi-cluster coordination]({{< relref "concepts/coordination" >}}) tests simulate several clusters sharing one Savings
+Plan. Each simulated cluster runs a real reconciler with its own fake Kubernetes client; all of them share
+one mock Prometheus server and one [DynamoDB Local](https://hub.docker.com/r/amazon/dynamodb-local) table.
+No AWS account, EKS cluster or Karpenter is needed.
+
+```bash
+# Start DynamoDB Local (override the endpoint with DYNAMODB_ENDPOINT)
+docker run -d -p 8000:8000 amazon/dynamodb-local
+
+# Run the multi-cluster and coordinator tests
+./bin/go/bin/go test -race ./pkg/coordination/ -run 'MultiCluster|Coordinator' -v
+
+# Legacy coordinator tests are behind a build tag and need dummy credentials
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+  ./bin/go/bin/go test -race -tags=integration ./pkg/coordination/ -run TestIntegration_
+```
+
+These tests are part of `make test` but **skip automatically** when DynamoDB Local is unreachable, so a
+passing `make test` without Docker has not exercised them. They shorten claim TTLs to seconds, so a full
+run takes about a minute.
+
 ### Test-Driven Development
 
 We encourage TDD:

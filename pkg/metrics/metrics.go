@@ -40,25 +40,30 @@ const (
 
 // Metric name constants.
 const (
-	MetricReconciliationDuration      = "reconciliation_duration_seconds"
-	MetricReconciliationTotal         = "reconciliation_total"
-	MetricLuminaDataFreshnessSeconds  = "lumina_data_freshness_seconds"
-	MetricLuminaDataAvailable         = "lumina_data_available"
-	MetricDecisionTotal               = "decision_total"
-	MetricReservedInstanceDataAvail   = "reserved_instance_data_available"
-	MetricReservedInstanceCount       = "reserved_instance_count"
-	MetricOverlayOperationsTotal      = "overlay_operations_total"
-	MetricOverlayOperationErrorsTotal = "overlay_operation_errors_total"
-	MetricOverlayCount                = "overlay_count"
-	MetricOverlayReady                = "overlay_ready"
-	MetricPrometheusQueryDuration     = "prometheus_query_duration_seconds"
-	MetricPrometheusQueryErrorsTotal  = "prometheus_query_errors_total"
-	MetricPrometheusQueryResultCount  = "prometheus_query_result_count"
-	MetricConfigOverlaysDisabled      = "config_overlays_disabled"
-	MetricConfigUtilizationThreshold  = "config_utilization_threshold_percent"
-	MetricSPUtilizationPercent        = "savings_plan_utilization_percent"
-	MetricSPRemainingCapacityDollars  = "savings_plan_remaining_capacity_dollars"
-	MetricInfo                        = "info"
+	MetricReconciliationDuration         = "reconciliation_duration_seconds"
+	MetricReconciliationTotal            = "reconciliation_total"
+	MetricLuminaDataFreshnessSeconds     = "lumina_data_freshness_seconds"
+	MetricLuminaDataAvailable            = "lumina_data_available"
+	MetricDecisionTotal                  = "decision_total"
+	MetricReservedInstanceDataAvail      = "reserved_instance_data_available"
+	MetricReservedInstanceCount          = "reserved_instance_count"
+	MetricOverlayOperationsTotal         = "overlay_operations_total"
+	MetricOverlayOperationErrorsTotal    = "overlay_operation_errors_total"
+	MetricOverlayCount                   = "overlay_count"
+	MetricOverlayReady                   = "overlay_ready"
+	MetricPrometheusQueryDuration        = "prometheus_query_duration_seconds"
+	MetricPrometheusQueryErrorsTotal     = "prometheus_query_errors_total"
+	MetricPrometheusQueryResultCount     = "prometheus_query_result_count"
+	MetricConfigOverlaysDisabled         = "config_overlays_disabled"
+	MetricConfigUtilizationThreshold     = "config_utilization_threshold_percent"
+	MetricSPUtilizationPercent           = "savings_plan_utilization_percent"
+	MetricSPRemainingCapacityDollars     = "savings_plan_remaining_capacity_dollars"
+	MetricCoordinationClaimAttemptsTotal = "coordination_claim_attempts_total"
+	MetricCoordinationClaimedCapacity    = "coordination_claimed_capacity_dollars_per_hour"
+	MetricCoordinationTotalClaimed       = "coordination_total_claimed_capacity_dollars_per_hour"
+	MetricCoordinationErrorsTotal        = "coordination_errors_total"
+	MetricCoordinationClaimDuration      = "coordination_claim_duration_seconds"
+	MetricInfo                           = "info"
 )
 
 // Label key constants.
@@ -76,6 +81,8 @@ const (
 	LabelType           = "type"
 	LabelVersion        = "version"
 	LabelDisabledMode   = "disabled_mode"
+	LabelClusterID      = "cluster_id"
+	LabelCoordOperation = "operation"
 )
 
 // Result represents the outcome of an operation.
@@ -172,6 +179,8 @@ const (
 	ReasonWaitingForDwell           DecisionReason = "waiting_for_dwell"
 	ReasonRIAvailable               DecisionReason = "ri_available"
 	ReasonRINotFound                DecisionReason = "ri_not_found"
+	ReasonReservedForHigherPriority DecisionReason = "reserved_for_higher_priority"
+	ReasonYieldedToHigherPriority   DecisionReason = "yielded_to_higher_priority"
 	ReasonUnknown                   DecisionReason = "unknown"
 )
 
@@ -195,25 +204,30 @@ func (s ShouldExist) String() string {
 
 // Metric help text constants.
 const (
-	helpReconciliationDuration      = "Duration of metrics reconciliation cycles"
-	helpReconciliationTotal         = "Total number of reconciliation cycles"
-	helpLuminaDataFreshnessSeconds  = "Age of Lumina data in seconds"
-	helpLuminaDataAvailable         = "1 if Lumina data is available and fresh, 0 if stale or unavailable"
-	helpDecisionTotal               = "Total decisions made by capacity type and outcome"
-	helpReservedInstanceDataAvail   = "1 if Lumina is exposing RI metrics, 0 if not"
-	helpReservedInstanceCount       = "Number of Reserved Instances detected by instance type"
-	helpOverlayOperationsTotal      = "Total NodeOverlay operations by type"
-	helpOverlayOperationErrorsTotal = "Total NodeOverlay operation errors"
-	helpOverlayCount                = "Current number of NodeOverlays managed by Veneer"
-	helpOverlayReady                = "Current number of Veneer-managed NodeOverlays not explicitly rejected by Karpenter"
-	helpPrometheusQueryDuration     = "Duration of Prometheus queries to Lumina metrics"
-	helpPrometheusQueryErrorsTotal  = "Total Prometheus query errors"
-	helpPrometheusQueryResultCount  = "Number of results returned by last Prometheus query"
-	helpConfigOverlaysDisabled      = "1 if overlay creation is disabled (dry-run mode), 0 if enabled"
-	helpConfigUtilizationThreshold  = "Configured utilization threshold for overlay deletion"
-	helpSPUtilizationPercent        = "Savings Plan utilization percentage by type, family, and region"
-	helpSPRemainingCapacityDollars  = "Savings Plan remaining capacity in dollars per hour"
-	helpInfo                        = "Controller information with version and mode labels"
+	helpReconciliationDuration         = "Duration of metrics reconciliation cycles"
+	helpReconciliationTotal            = "Total number of reconciliation cycles"
+	helpLuminaDataFreshnessSeconds     = "Age of Lumina data in seconds"
+	helpLuminaDataAvailable            = "1 if Lumina data is available and fresh, 0 if stale or unavailable"
+	helpDecisionTotal                  = "Total decisions made by capacity type and outcome"
+	helpReservedInstanceDataAvail      = "1 if Lumina is exposing RI metrics, 0 if not"
+	helpReservedInstanceCount          = "Number of Reserved Instances detected by instance type"
+	helpOverlayOperationsTotal         = "Total NodeOverlay operations by type"
+	helpOverlayOperationErrorsTotal    = "Total NodeOverlay operation errors"
+	helpOverlayCount                   = "Current number of NodeOverlays managed by Veneer"
+	helpOverlayReady                   = "Current number of Veneer-managed NodeOverlays not explicitly rejected by Karpenter"
+	helpPrometheusQueryDuration        = "Duration of Prometheus queries to Lumina metrics"
+	helpPrometheusQueryErrorsTotal     = "Total Prometheus query errors"
+	helpPrometheusQueryResultCount     = "Number of results returned by last Prometheus query"
+	helpConfigOverlaysDisabled         = "1 if overlay creation is disabled (dry-run mode), 0 if enabled"
+	helpConfigUtilizationThreshold     = "Configured utilization threshold for overlay deletion"
+	helpSPUtilizationPercent           = "Savings Plan utilization percentage by type, family, and region"
+	helpSPRemainingCapacityDollars     = "Savings Plan remaining capacity in dollars per hour"
+	helpCoordinationClaimAttemptsTotal = "Total number of capacity claim attempts by cluster and result"
+	helpCoordinationClaimedCapacity    = "Currently claimed capacity in dollars per hour by cluster"
+	helpCoordinationTotalClaimed       = "Total capacity claimed by all clusters in dollars per hour"
+	helpCoordinationErrorsTotal        = "Total coordination errors by reason"
+	helpCoordinationClaimDuration      = "Duration of DynamoDB coordination operations"
+	helpInfo                           = "Controller information with version and mode labels"
 )
 
 // Reason string patterns used for sanitization.
@@ -226,6 +240,8 @@ const (
 	reasonPatternWaitingForDwell = "waiting for"
 	reasonPatternRIAvailable     = "reserved instances available"
 	reasonPatternNoRI            = "no reserved instances"
+	reasonPatternPriorityReserve = "reserved for higher-priority"
+	reasonPatternPriorityYield   = "yielding borrowed capacity"
 )
 
 // Version is set at build time via ldflags.
@@ -318,6 +334,25 @@ type Metrics struct {
 
 	// ConfigUtilizationThreshold reports the configured utilization threshold.
 	ConfigUtilizationThreshold prometheus.Gauge
+
+	// ===================
+	// Coordination Metrics
+	// ===================
+
+	// CoordinationClaimAttemptsTotal counts capacity claim attempts by cluster and result.
+	CoordinationClaimAttemptsTotal *prometheus.CounterVec
+
+	// CoordinationClaimedCapacity tracks currently claimed capacity per cluster.
+	CoordinationClaimedCapacity *prometheus.GaugeVec
+
+	// CoordinationTotalClaimed tracks total capacity claimed by all clusters.
+	CoordinationTotalClaimed *prometheus.GaugeVec
+
+	// CoordinationErrorsTotal counts coordination errors by reason.
+	CoordinationErrorsTotal *prometheus.CounterVec
+
+	// CoordinationClaimDuration tracks duration of coordination operations.
+	CoordinationClaimDuration *prometheus.HistogramVec
 
 	// ===================
 	// Info Metric
@@ -440,6 +475,37 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help:      helpConfigUtilizationThreshold,
 		}),
 
+		CoordinationClaimAttemptsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: Namespace,
+			Name:      MetricCoordinationClaimAttemptsTotal,
+			Help:      helpCoordinationClaimAttemptsTotal,
+		}, []string{LabelClusterID, LabelCapacityType, LabelResult}),
+
+		CoordinationClaimedCapacity: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Name:      MetricCoordinationClaimedCapacity,
+			Help:      helpCoordinationClaimedCapacity,
+		}, []string{LabelClusterID, LabelCapacityType}),
+
+		CoordinationTotalClaimed: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Name:      MetricCoordinationTotalClaimed,
+			Help:      helpCoordinationTotalClaimed,
+		}, []string{LabelCapacityType}),
+
+		CoordinationErrorsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: Namespace,
+			Name:      MetricCoordinationErrorsTotal,
+			Help:      helpCoordinationErrorsTotal,
+		}, []string{LabelReason}),
+
+		CoordinationClaimDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Name:      MetricCoordinationClaimDuration,
+			Help:      helpCoordinationClaimDuration,
+			Buckets:   prometheus.DefBuckets,
+		}, []string{LabelCoordOperation}),
+
 		Info: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: Namespace,
 			Name:      MetricInfo,
@@ -467,6 +533,11 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		m.PrometheusQueryResultCount,
 		m.ConfigOverlaysDisabled,
 		m.ConfigUtilizationThreshold,
+		m.CoordinationClaimAttemptsTotal,
+		m.CoordinationClaimedCapacity,
+		m.CoordinationTotalClaimed,
+		m.CoordinationErrorsTotal,
+		m.CoordinationClaimDuration,
 		m.Info,
 	)
 
@@ -623,6 +694,12 @@ func BoolToShouldExist(b bool) ShouldExist {
 // SanitizeReason converts a decision reason string to a controlled DecisionReason.
 func SanitizeReason(reason string) DecisionReason {
 	switch {
+	// Checked first: priority denial reasons mention capacity figures that must
+	// not be mistaken for a capacity-floor or threshold reason.
+	case strings.Contains(reason, reasonPatternPriorityReserve):
+		return ReasonReservedForHigherPriority
+	case strings.Contains(reason, reasonPatternPriorityYield):
+		return ReasonYieldedToHigherPriority
 	case strings.Contains(reason, reasonPatternAboveThreshold):
 		return ReasonUtilizationAboveThreshold
 	case strings.Contains(reason, reasonPatternBelowThreshold):
@@ -656,4 +733,37 @@ func CapacityTypeFromOverlay(ct string) CapacityType {
 	default:
 		return CapacityType(ct)
 	}
+}
+
+// RecordCoordinationClaimAttempt records a capacity claim attempt.
+//
+// result should be "success", "success_borrowed" (admitted above the priority
+// ceiling using idle headroom), "denied", "denied_priority" (capacity remains but
+// is reserved for higher priority tiers), or "error".
+func (m *Metrics) RecordCoordinationClaimAttempt(clusterID, capacityType, result string) {
+	m.CoordinationClaimAttemptsTotal.WithLabelValues(clusterID, capacityType, result).Inc()
+}
+
+// SetCoordinationClaimedCapacity sets the currently claimed capacity for a cluster.
+func (m *Metrics) SetCoordinationClaimedCapacity(clusterID, capacityType string, amount float64) {
+	m.CoordinationClaimedCapacity.WithLabelValues(clusterID, capacityType).Set(amount)
+}
+
+// SetCoordinationTotalClaimed sets the total capacity claimed by all clusters.
+func (m *Metrics) SetCoordinationTotalClaimed(capacityType string, total float64) {
+	m.CoordinationTotalClaimed.WithLabelValues(capacityType).Set(total)
+}
+
+// RecordCoordinationError records a coordination error.
+//
+// reason should be "table_not_found", "access_denied", "timeout", etc.
+func (m *Metrics) RecordCoordinationError(reason string) {
+	m.CoordinationErrorsTotal.WithLabelValues(reason).Inc()
+}
+
+// RecordCoordinationOperation records the duration of a coordination operation.
+//
+// operation should be "claim", "renew", "release", or "query"
+func (m *Metrics) RecordCoordinationOperation(operation string, durationSeconds float64) {
+	m.CoordinationClaimDuration.WithLabelValues(operation).Observe(durationSeconds)
 }

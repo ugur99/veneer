@@ -28,6 +28,11 @@ Veneer intentionally does **not** duplicate Lumina metrics (which are already in
 | [`veneer_prometheus_query_duration_seconds`](#prometheus-query-metrics) | Histogram | Prometheus query duration |
 | [`veneer_prometheus_query_errors_total`](#prometheus-query-metrics) | Counter | Prometheus query errors |
 | [`veneer_prometheus_query_result_count`](#prometheus-query-metrics) | Gauge | Prometheus query result count |
+| [`veneer_coordination_claim_attempts_total`](#coordination-metrics) | Counter | Capacity claim attempts by result |
+| [`veneer_coordination_claimed_capacity_dollars_per_hour`](#coordination-metrics) | Gauge | This cluster's claimed capacity |
+| [`veneer_coordination_total_claimed_capacity_dollars_per_hour`](#coordination-metrics) | Gauge | Capacity claimed by all clusters |
+| [`veneer_coordination_errors_total`](#coordination-metrics) | Counter | Coordination errors |
+| [`veneer_coordination_claim_duration_seconds`](#coordination-metrics) | Histogram | DynamoDB coordination operation duration |
 | [`veneer_config_overlays_disabled`](#configuration-metrics) | Gauge | Whether overlays are disabled |
 | [`veneer_config_utilization_threshold_percent`](#configuration-metrics) | Gauge | Configured utilization threshold |
 | [`veneer_info`](#info-metric) | Gauge | Controller version info |
@@ -58,7 +63,7 @@ Veneer intentionally does **not** duplicate Lumina metrics (which are already in
 |-------|--------|-------------|
 | `capacity_type` | `compute_savings_plan`, `ec2_instance_savings_plan`, `reserved_instance`, `preference` | Type of AWS pre-paid capacity |
 | `should_exist` | `true`, `false` | Whether an overlay should exist based on the decision |
-| `reason` | `capacity_available`, `utilization_above_threshold`, `no_capacity`, `ri_available`, `ri_not_found`, `unknown` | Reason for the decision |
+| `reason` | `capacity_available`, `utilization_above_threshold`, `no_capacity`, `disabled`, `below_capacity_floor`, `waiting_for_dwell`, `ri_available`, `ri_not_found`, `reserved_for_higher_priority`, `yielded_to_higher_priority`, `unknown` | Reason for the decision. The last two come from [multi-cluster coordination](#coordination-metrics). |
 
 ## Reserved Instance Metrics
 
@@ -117,6 +122,25 @@ Both gauges are seeded to `0` for every capacity type at startup, so zero-value 
 | `sp_capacity` | Savings Plan remaining capacity query |
 | `ri` | Reserved Instance count query |
 | `data_freshness` | Lumina data freshness check |
+
+## Coordination Metrics
+
+Emitted when [multi-cluster coordination]({{< relref "../concepts/coordination" >}}) is enabled.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `veneer_coordination_claim_attempts_total` | Counter | `cluster_id`, `capacity_type`, `result` | Capacity claim attempts. |
+| `veneer_coordination_claimed_capacity_dollars_per_hour` | Gauge | `cluster_id`, `capacity_type` | This cluster's claim: set on a successful claim, reset to `0` when the claim is released. Not reset if the claim lapses without a release (for example after renewal failures). |
+| `veneer_coordination_total_claimed_capacity_dollars_per_hour` | Gauge | `capacity_type` | Capacity claimed by all clusters, as seen at this cluster's last claim attempt. |
+| `veneer_coordination_errors_total` | Counter | `reason` | Coordination errors. While `claim_failed` errors persist, Compute SP overlays are not created. |
+| `veneer_coordination_claim_duration_seconds` | Histogram | `operation` | Duration of DynamoDB coordination operations. Uses default Prometheus buckets. |
+
+| Label | Values | Description |
+|-------|--------|-------------|
+| `result` | `success`, `success_borrowed`, `denied`, `denied_priority`, `error` | `success_borrowed`: admitted above the priority ceiling using idle headroom. `denied`: capacity full or claim already held. `denied_priority`: capacity remains but is reserved for higher tiers. |
+| `capacity_type` | `compute_savings_plan` | Coordinated capacity type |
+| `reason` | `claim_failed`, `renew_failed`, `release_failed` | Failed coordination operation |
+| `operation` | `claim`, `renew`, `release` | Coordination operation |
 
 ## Configuration Metrics
 

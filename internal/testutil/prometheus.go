@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 )
 
 // MockPrometheusServer creates an in-memory HTTP server that responds to Prometheus API queries
@@ -43,8 +44,10 @@ import (
 //	// Use server.URL in your Veneer Prometheus client
 //	client := prometheus.NewClient(server.URL)
 type MockPrometheusServer struct {
-	Server  *httptest.Server
-	URL     string
+	Server *httptest.Server
+	URL    string
+	// mu guards metrics so tests can swap fixtures while reconcilers are querying.
+	mu      sync.RWMutex
 	metrics map[string]string // query -> response JSON
 }
 
@@ -77,6 +80,8 @@ func (m *MockPrometheusServer) Close() {
 //	    testutil.LuminaMetricsWithNoCapacity(),
 //	)
 func (m *MockPrometheusServer) SetMetrics(fixtures ...MetricFixture) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, fixture := range fixtures {
 		for query, response := range fixture {
 			m.metrics[query] = response
@@ -87,6 +92,8 @@ func (m *MockPrometheusServer) SetMetrics(fixtures ...MetricFixture) {
 // ClearMetrics removes all loaded metrics from the server.
 // Useful for resetting state between tests.
 func (m *MockPrometheusServer) ClearMetrics() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.metrics = make(map[string]string)
 }
 
@@ -115,7 +122,9 @@ func (m *MockPrometheusServer) handler(w http.ResponseWriter, r *http.Request) {
 	query = strings.TrimSpace(query)
 
 	// Look up response
+	m.mu.RLock()
 	response, ok := m.metrics[query]
+	m.mu.RUnlock()
 	if !ok {
 		// Return empty result set if query not found (not an error)
 		w.Header().Set("Content-Type", "application/json")
